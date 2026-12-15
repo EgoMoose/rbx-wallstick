@@ -14,6 +14,12 @@ local CharacterHelper = require(script.CharacterHelper)
 
 local globalRenderTicket = 0
 
+local SIMULATION_PRIORITY = 1000
+local SIMULATION_STEP = 1 / 60
+
+local COLLIDER_PADDING = Vector3.new(10, 10, 10)
+local MAX_LOOKAHEAD_TIME = 0.25
+
 local CLASS_NAMES_TO_CONVERT = {
 	["Seat"] = { ClassName = "Part" },
 	["VehicleSeat"] = { ClassName = "Part" },
@@ -61,6 +67,10 @@ export type Wallstick = typeof(setmetatable(
 
 		geometry: Folder,
 		cachedCollisionGeometry: { [BasePart]: BasePart },
+		pendingDestroy: { Instance },
+		destroyRequested: boolean,
+		usingSimulationBinding: boolean,
+		lookaheadTime: number,
 
 		real: CharacterHelper.RealCharacter,
 		fake: CharacterHelper.FakeCharacter,
@@ -91,6 +101,10 @@ function WallstickClass.new(options: Options): Wallstick
 	self.trove:Add(self.geometry)
 
 	self.cachedCollisionGeometry = {}
+	self.pendingDestroy = {}
+	self.destroyRequested = false
+	self.usingSimulationBinding = false
+	self.lookaheadTime = SIMULATION_STEP * 2
 
 	self.real = CharacterHelper.real(Players.LocalPlayer)
 	self.fake = CharacterHelper.fake(Players.LocalPlayer)
@@ -114,8 +128,20 @@ function WallstickClass.new(options: Options): Wallstick
 		end
 	end))
 
+	local bound, connection = pcall(function()
+		return RunService:BindToSimulation(function(dt)
+			self.usingSimulationBinding = true
+			self.lookaheadTime = math.min(dt * 2, MAX_LOOKAHEAD_TIME)
+			self:_stepSimulation()
+		end, Enum.StepFrequency.Hz60, SIMULATION_PRIORITY)
+	end)
+
+	if bound then
+		self.trove:Add(connection)
+	end
+
 	self.trove:Add(RunService.PostSimulation:Connect(function(dt)
-		self:_stepPhysics(dt)
+		self:_stepPostSimulation(dt)
 	end))
 
 	globalRenderTicket = globalRenderTicket + 1
@@ -182,14 +208,20 @@ function WallstickClass._updateCollisionGeometry(self: Wallstick)
 	local realRootCF = self.real.rootPart.CFrame
 	local stickCFInv = self.part.CFrame:Inverse()
 
-	local colliderBoxSizeHalf = Vector3.new(10, 10, 10)
+	local fakeVelocity = self.fake.rootPart.AssemblyLinearVelocity
+	local worldVelocity = self.part.CFrame:VectorToWorldSpace(originCF:VectorToObjectSpace(fakeVelocity))
 
-	-- stylua: ignore
-	-- selene: allow (deprecated)
-	local parts = workspace:FindPartsInRegion3WithIgnoreList(Region3.new(
-		realRootCF.Position - colliderBoxSizeHalf,
-		realRootCF.Position + colliderBoxSizeHalf
-	), {self.real.character, self.options.parent} :: {Instance}, 1000) :: {BasePart}
+	local boxStart = realRootCF.Position
+	local boxEnd = boxStart + worldVelocity * self.lookaheadTime
+	local boxMin = boxStart:Min(boxEnd) - COLLIDER_PADDING
+	local boxMax = boxStart:Max(boxEnd) + COLLIDER_PADDING
+
+	local overlapParams = OverlapParams.new()
+	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+	overlapParams.FilterDescendantsInstances = { self.real.character, self.options.parent }
+	overlapParams.MaxParts = 1000
+
+	local parts = workspace:GetPartBoundsInBox(CFrame.new((boxMin + boxMax) / 2), boxMax - boxMin, overlapParams)
 
 	for _, realPart in parts do
 		local collisionPart: BasePart
@@ -208,25 +240,24 @@ function WallstickClass._updateCollisionGeometry(self: Wallstick)
 
 				collisionPart = convertedPart :: BasePart
 			else
-				collisionPart = realPart:Clone()
+				collisionPart = Instance.fromExisting(realPart)
 				collisionPart.Name = "Part"
-				collisionPart:ClearAllChildren()
 			end
 
 			collisionPart.CollisionGroup = "WallstickCollision"
+			collisionPart.CastShadow = false
+			collisionPart.Transparency = 1
+			collisionPart.Anchored = true
 			collisionPart.Parent = self.geometry
 		else
 			collisionPart = foundPart
 		end
 
-		collisionPart.Anchored = true
-		collisionPart.CastShadow = false
 		collisionPart.AssemblyLinearVelocity = Vector3.zero
 		collisionPart.AssemblyAngularVelocity = Vector3.zero
 		collisionPart.CFrame = originCF * (stickCFInv * realPart.CFrame)
 		collisionPart.Size = realPart.Size
 		collisionPart.CanCollide = realPart.CanCollide
-		collisionPart.Transparency = 1
 
 		self.cachedCollisionGeometry[realPart] = collisionPart
 		newCachedCollisionGeometry[realPart] = collisionPart
@@ -235,7 +266,8 @@ function WallstickClass._updateCollisionGeometry(self: Wallstick)
 	for realPart, collisionPart in self.cachedCollisionGeometry do
 		if not newCachedCollisionGeometry[realPart] then
 			self.cachedCollisionGeometry[realPart] = nil
-			collisionPart:Destroy()
+			collisionPart.CanCollide = false
+			table.insert(self.pendingDestroy, collisionPart)
 		end
 	end
 end
@@ -285,19 +317,45 @@ function WallstickClass._stepRenderCharacter(self: Wallstick, _dt: number)
 	end
 end
 
-function WallstickClass._stepPhysics(self: Wallstick, _dt: number)
-	if self.fake.rootPart.Position.Y <= workspace.FallenPartsDestroyHeight then
-		self:Destroy()
-		return
-	end
-
+function WallstickClass._syncRealRoot(self: Wallstick)
 	local realRootCFrame = self:_getCalculatedRealRootCFrame()
 
 	self.real.rootPart.CFrame = realRootCFrame
 	self.real.alignPosition.Position = realRootCFrame.Position
 	self.real.alignOrientation.CFrame = realRootCFrame
+end
 
+function WallstickClass._stepSimulation(self: Wallstick)
+	if self.destroyRequested then
+		return
+	end
+
+	if self.fake.rootPart.Position.Y <= workspace.FallenPartsDestroyHeight then
+		self.destroyRequested = true
+		return
+	end
+
+	self:_syncRealRoot()
 	self:_updateCollisionGeometry()
+end
+
+function WallstickClass._stepPostSimulation(self: Wallstick, dt: number)
+	if not self.usingSimulationBinding then
+		self.lookaheadTime = math.clamp(dt * 2, SIMULATION_STEP * 2, MAX_LOOKAHEAD_TIME)
+		self:_stepSimulation()
+	end
+
+	for _, instance in self.pendingDestroy do
+		instance:Destroy()
+	end
+	table.clear(self.pendingDestroy)
+
+	if self.destroyRequested then
+		self:Destroy()
+		return
+	end
+
+	self:_syncRealRoot()
 	self:_trySendReplication(false)
 end
 
