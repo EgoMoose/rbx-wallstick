@@ -169,6 +169,8 @@ function WallstickClass.new(options: Options): Wallstick
 		self.real.humanoid.EvaluateStateMachine = true
 		self.real.rootPart.Anchored = false
 
+		Replication.clear()
+
 		self.streamingFocus.part.CFrame = self.options.origin
 		self.streamingFocus.alignPosition.Position = self.options.origin.Position
 		self.streamingFocus.alignOrientation.CFrame = self.options.origin
