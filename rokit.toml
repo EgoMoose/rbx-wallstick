@@ -4,10 +4,10 @@
 # New tools can be added by running `rokit add <tool>` in a terminal.
 
 [tools]
-rojo = "rojo-rbx/rojo@7.7.1"
-lune = "lune-org/lune@0.11.1"
+rojo = "rojo-rbx/rojo@7.8.0"
+lune = "lune-org/lune@0.11.2"
 wally = "UpliftGames/wally@0.3.2"
-selene = "Kampfkarren/selene@0.32.0"
-stylua = "JohnnyMorganz/stylua@2.6.0"
-luau-lsp = "JohnnyMorganz/luau-lsp@1.70.1"
+selene = "Kampfkarren/selene@0.33.0"
+stylua = "JohnnyMorganz/stylua@2.7.0"
+luau-lsp = "JohnnyMorganz/luau-lsp@1.71.0"
 wally-package-types = "JohnnyMorganz/wally-package-types@1.7.0"
