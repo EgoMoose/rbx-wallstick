@@ -185,10 +185,12 @@ function Replication.listenClient()
 		return
 	end
 
-	local states: { [Model]: PlaybackState } = setmetatable({}, { __mode = "k" }) :: any
+	local states: { [Model]: PlaybackState } = {}
+	local visited: { [Model]: true } = {}
 
 	RunService.PreRender:Connect(function(dt)
 		local serverNow = workspace:GetServerTimeNow()
+		table.clear(visited)
 
 		for _, player in Players:GetPlayers() do
 			if player == Players.LocalPlayer then
@@ -199,6 +201,8 @@ function Replication.listenClient()
 			if not character then
 				continue
 			end
+
+			visited[character] = true
 
 			local rootPart = character:FindFirstChild("HumanoidRootPart") :: BasePart?
 			local part, offset, sampleTime = getStick(character)
@@ -261,6 +265,12 @@ function Replication.listenClient()
 
 			rootPart.CFrame = state.part.CFrame * sampleSnapshots(state.snapshots, state.renderTime)
 			rootPart.Anchored = true
+		end
+
+		for character in states do
+			if not visited[character] then
+				states[character] = nil
+			end
 		end
 	end)
 end
